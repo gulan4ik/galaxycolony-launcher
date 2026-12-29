@@ -16,9 +16,6 @@ jobs:
           - os: ubuntu-latest
             name: GalaxyColonyLauncher-Linux
             file: dist/GalaxyColonyLauncher
-          - os: macos-latest
-            name: GalaxyColonyLauncher-macOS
-            file: dist/GalaxyColonyLauncher-macOS.zip
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,10 +26,6 @@ jobs:
         run: ./build.bat
       - if: runner.os == 'Linux'
         run: python -m PyInstaller --noconfirm --onefile --windowed --name GalaxyColonyLauncher --distpath dist main.py
-      - if: runner.os == 'macOS'
-        run: |
-          python -m PyInstaller --noconfirm --onefile --windowed --icon GalaxyColony.icns --name GalaxyColonyLauncher main.py
-          ditto -c -k --sequesterRsrc --keepParent dist/GalaxyColonyLauncher.app dist/GalaxyColonyLauncher-macOS.zip
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -51,4 +44,3 @@ jobs:
           files: |
             release-assets/GalaxyColonyLauncher-Windows/GalaxyColonyLauncher.exe
             release-assets/GalaxyColonyLauncher-Linux/GalaxyColonyLauncher
-            release-assets/GalaxyColonyLauncher-macOS/GalaxyColonyLauncher-macOS.zip
