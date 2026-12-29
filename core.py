@@ -277,6 +277,17 @@ def _arch() -> str:
     return "x86" if m in ("i386", "i686", "x86") else "x64"
 
 
+def _unsupported_graphics_mod(path: str) -> bool:
+    """Iris/Sodium versions in the old pack break GeckoLib rendering."""
+    normalized = path.replace("\\", "/").lower()
+    name = Path(normalized).name
+    return (
+        "/mods/" in "/" + normalized
+        and name.endswith(".jar")
+        and name.startswith(("iris-", "sodium-"))
+    )
+
+
 def _allowed(entry) -> bool:
     if isinstance(entry, str):
         return True
@@ -632,7 +643,14 @@ class LauncherState:
             try:
                 set_status("Проверяю Java, NeoForge и файлы...", busy=True, ready=False)
                 manifest = api(self.base, "/api/manifest", token=self.token)
-                files = manifest["files"]
+                files = [
+                    entry for entry in manifest["files"]
+                    if not _unsupported_graphics_mod(entry["path"])
+                ]
+                # Do not leave incompatible graphics mods from older installs.
+                for entry in manifest["files"]:
+                    if _unsupported_graphics_mod(entry["path"]):
+                        (mc_home() / entry["path"]).unlink(missing_ok=True)
                 STATE["progress"] = 0
                 STATE["total"] = len(files)
                 java = find_java() or install_java()
