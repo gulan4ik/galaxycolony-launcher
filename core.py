@@ -312,6 +312,127 @@ def _flatten(args):
     return out
 
 
+LIBRARY_URL = "https://libraries.minecraft.net/"
+ASSET_URL = "https://resources.download.minecraft.net/"
+
+
+def _parent_profile() -> dict:
+    mc = mc_home()
+    neo = json.loads(neoforge_profile_path().read_text())
+    parent_id = neo.get("inheritsFrom", "1.21.1")
+    parent_path = mc / "versions" / parent_id / (parent_id + ".json")
+    return json.loads(parent_path.read_text()) if parent_path.exists() else {}
+
+
+def ensure_assets():
+    """Скачать индекс ресурсов ванильного Minecraft и недостающие объекты (звуки, текстуры, иконки)."""
+    if not neoforge_profile_path().exists():
+        return
+    parent = _parent_profile()
+    meta = parent.get("assetIndex") or {}
+    idx_id = str(meta.get("id") or parent.get("assets") or "17")
+    assets = mc_home() / "assets"
+    idx_dir = assets / "indexes"
+    idx_dir.mkdir(parents=True, exist_ok=True)
+    idx_path = idx_dir / (idx_id + ".json")
+    need_index = not idx_path.exists()
+    if not need_index and meta.get("sha1"):
+        need_index = hashlib.sha1(idx_path.read_bytes()).hexdigest() != meta["sha1"]
+    if need_index:
+        url = meta.get("url") or ("https://piston-meta.mojang.com/mc/assets/" + idx_id + "/" + idx_id + ".json")
+        log("Скачиваю индекс ресурсов Minecraft " + idx_id + "...")
+        with urlopen(Request(url, headers=UA), timeout=120) as r:
+            idx_path.write_bytes(r.read())
+    index = json.loads(idx_path.read_text(encoding="utf-8"))
+    objects = index.get("objects", {})
+    obj_dir = assets / "objects"
+    todo = []
+    for o in objects.values():
+        h = o.get("hash", "")
+        if h and not (obj_dir / h[:2] / h).is_file():
+            todo.append(h)
+    todo = list(dict.fromkeys(todo))
+    if not todo:
+        return
+    log(f"Докачиваю ресурсы Minecraft: {len(todo)} из {len(objects)}...")
+    STATE["progress"] = 0
+    STATE["total"] = len(todo)
+
+    def fetch(h):
+        dest = obj_dir / h[:2] / h
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".part")
+        with urlopen(Request(ASSET_URL + h[:2] + "/" + h, headers=UA), timeout=120) as r, tmp.open("wb") as f:
+            shutil.copyfileobj(r, f)
+        tmp.replace(dest)
+        STATE["progress"] += 1
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(fetch, h) for h in todo]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+    log("Ресурсы Minecraft загружены")
+
+
+def _profile_libraries() -> list[tuple[str, str]]:
+    """(относительный путь, url) библиотек профилей NeoForge и ванильного Minecraft для текущей ОС."""
+    neo = json.loads(neoforge_profile_path().read_text())
+    parent = _parent_profile()
+    out, seen = [], set()
+    for prof in (parent, neo):
+        for lib in prof.get("libraries", []):
+            if not _allowed(lib):
+                continue
+            art = lib.get("downloads", {}).get("artifact", {})
+            rel = art.get("path")
+            if not rel or rel in seen:
+                continue
+            seen.add(rel)
+            out.append((rel, art.get("url") or (LIBRARY_URL + rel)))
+    return out
+
+
+def ensure_libraries():
+    """Докачать отсутствующие библиотеки Minecraft/NeoForge (netty, authlib, lwjgl и т.д.)."""
+    if not neoforge_profile_path().exists():
+        return
+    base = mc_home() / "libraries"
+    missing = [(rel, url) for rel, url in _profile_libraries() if not (base / rel).is_file()]
+    if not missing:
+        return
+    log(f"Докачиваю библиотеки Minecraft/NeoForge: {len(missing)} шт.")
+    for rel, url in missing:
+        dest = base / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        with urlopen(Request(url, headers=UA), timeout=120) as r, tmp.open("wb") as f:
+            shutil.copyfileobj(r, f)
+        tmp.replace(dest)
+    log("Библиотеки загружены")
+
+
+def disable_extra_mods(files: list[dict]):
+    """Перенести в mods_disabled/ jar-моды, которых нет в манифесте лаунчера."""
+    mods_dir = mc_home() / "mods"
+    if not mods_dir.is_dir():
+        return
+    expected = {str(e.get("path", "")).replace("\\", "/") for e in files}
+    backup_dir = mc_home() / "mods_disabled"
+    moved = []
+    for p in sorted(mods_dir.glob("*.jar")):
+        if ("mods/" + p.name) in expected:
+            continue
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        target = backup_dir / p.name
+        if target.exists():
+            target.unlink()
+        p.replace(target)
+        moved.append(p.name)
+    if moved:
+        log(f"Отключены лишние моды ({len(moved)}): " + ", ".join(moved[:8])
+            + (" ..." if len(moved) > 8 else "") + f" (перенесены в {backup_dir})")
+
+
 def build_launch_command(java_bin: str, username: str, mc_uuid: str, access_token: str,
                          ram_gb: int = 4) -> list[str]:
     """Собрать команду прямого запуска NeoForge 21.1.235 с данными аккаунта сайта."""
@@ -323,16 +444,25 @@ def build_launch_command(java_bin: str, username: str, mc_uuid: str, access_toke
 
     libs = []
     seen = set()
+    missing = []
     for prof in (parent, neo):
         for lib in prof.get("libraries", []):
+            if not _allowed(lib):
+                continue
             art = lib.get("downloads", {}).get("artifact", {})
             rel = art.get("path")
             if not rel:
                 continue
             p = mc / "libraries" / rel
-            if p.exists() and str(p) not in seen:
-                seen.add(str(p))
-                libs.append(str(p))
+            if p.exists():
+                if str(p) not in seen:
+                    seen.add(str(p))
+                    libs.append(str(p))
+            elif rel not in missing:
+                missing.append(rel)
+    if missing:
+        raise RuntimeError("Не хватает библиотек (" + str(len(missing)) + "): " + ", ".join(missing[:5])
+                           + ". Нажми «Проверить / докачать»")
     client = mc / "libraries" / "net" / "neoforged" / "neoforge" / NEOFORGE_VERSION / (
         "neoforge-" + NEOFORGE_VERSION + "-client.jar")
     if not client.exists():
@@ -394,6 +524,8 @@ def launch_client(username: str, mc_uuid: str, access_token: str, ram_gb: int = 
     if client_running():
         raise RuntimeError("Клиент уже запущен")
     java = find_java() or install_java()
+    ensure_libraries()
+    ensure_assets()
     cmd = build_launch_command(java, username, mc_uuid, access_token, ram_gb)
     logfile = APP / "client.log"
     logfile.write_text(" ".join(cmd[:6]) + " ... [cmd length=" + str(len(cmd)) + "]\n")
@@ -505,11 +637,16 @@ class LauncherState:
                 STATE["total"] = len(files)
                 java = find_java() or install_java()
                 ensure_neoforge(java)
+                ensure_libraries()
+                ensure_assets()
+                disable_extra_mods(files)
                 todo = [e for e in files
                         if not (mc_home() / e["path"]).exists()
                         or (mc_home() / e["path"]).stat().st_size != e["size"]
                         or sha256_file(mc_home() / e["path"]) != e["sha256"]]
                 log(f"Файлов: {len(files)}, требует скачивания: {len(todo)}")
+                STATE["progress"] = 0
+                STATE["total"] = max(1, len(files))
                 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                     for fut in concurrent.futures.as_completed([ex.submit(self._download, e) for e in todo]):
                         fut.result()
