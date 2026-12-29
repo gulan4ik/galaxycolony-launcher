@@ -12,13 +12,13 @@ jobs:
         include:
           - os: windows-latest
             name: GalaxyColonyLauncher-Windows
-            file: launcher_client/dist/GalaxyColonyLauncher.exe
+            file: dist/GalaxyColonyLauncher.exe
           - os: ubuntu-latest
             name: GalaxyColonyLauncher-Linux
-            file: launcher_client/dist/GalaxyColonyLauncher
+            file: dist/GalaxyColonyLauncher
           - os: macos-latest
             name: GalaxyColonyLauncher-macOS
-            file: launcher_client/dist/GalaxyColonyLauncher-macOS.zip
+            file: dist/GalaxyColonyLauncher-macOS.zip
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,13 +26,10 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install --upgrade pip PySide6 pyinstaller
       - if: runner.os == 'Windows'
-        working-directory: launcher_client
         run: ./build.bat
       - if: runner.os == 'Linux'
-        working-directory: launcher_client
         run: python -m PyInstaller --noconfirm --onefile --windowed --name GalaxyColonyLauncher --distpath dist main.py
       - if: runner.os == 'macOS'
-        working-directory: launcher_client
         run: |
           python -m PyInstaller --noconfirm --onefile --windowed --icon GalaxyColony.icns --name GalaxyColonyLauncher main.py
           ditto -c -k --sequesterRsrc --keepParent dist/GalaxyColonyLauncher.app dist/GalaxyColonyLauncher-macOS.zip
