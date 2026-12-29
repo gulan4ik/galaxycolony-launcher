@@ -134,9 +134,14 @@ def java_ok(java_bin: str) -> bool:
 
 
 def find_java() -> str:
-    jre = APP / "jre/bin/java.exe" if platform.system() == "Windows" else APP / "jre/bin/java"
-    if jre.exists() and java_ok(str(jre)):
-        return str(jre)
+    if platform.system() == "Windows":
+        candidates = [APP / "jre/bin/java.exe"]
+        candidates.extend(APP.joinpath("jre").rglob("bin/java.exe"))
+    else:
+        candidates = [APP / "jre/bin/java"]
+    for jre in candidates:
+        if jre.exists() and java_ok(str(jre)):
+            return str(jre)
     system = shutil.which("java")
     if system and java_ok(system):
         return system
@@ -168,14 +173,12 @@ def install_java() -> str:
     found = next((p for p in target.rglob("bin/" + exe) if p.is_file()), None)
     if not found:
         raise RuntimeError("В распакованном JRE не найден " + exe)
-    bindir = target / "bin"
-    bindir.mkdir(exist_ok=True)
-    link = bindir / exe
-    if found.resolve() != link.resolve():
-        link.symlink_to(found.resolve())
     dest.unlink(missing_ok=True)
     log("Java 21 установлена")
-    return str(link)
+    # Windows требует специального права для symlink. Возвращаем настоящий
+    # java.exe из распакованного JRE; find_java() найдёт его и при следующем
+    # запуске. На Unix можно было бы сделать alias, но он не нужен.
+    return str(found)
 
 
 def neoforge_profile_path() -> Path:
