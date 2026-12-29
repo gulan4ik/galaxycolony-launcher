@@ -3,7 +3,7 @@
 ## Требования
 
 - Windows 10/11 x64
-- Python 3.11 или 3.12 x64 с сайта https://www.python.org/downloads/windows/
+- Python 3.11–3.14 x64 с сайта https://www.python.org/downloads/windows/
 - при установке Python включить **Add Python to PATH**
 
 ## Сборка
@@ -11,10 +11,11 @@
 Распакуй папку `launcher_client`, открой в ней PowerShell и выполни:
 
 ```powershell
-py -3 -m pip install --upgrade pip
-py -3 -m pip install PySide6 pyinstaller
 .\build.bat
 ```
+
+Скрипт сам установит/обновит зависимости (`PySide6` и `pyinstaller`) и соберёт `.exe`.
+Если PowerShell не запускает `.bat`, выполни `cmd /c build.bat`.
 
 Готовый файл появится здесь:
 

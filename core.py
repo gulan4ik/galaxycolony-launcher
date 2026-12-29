@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tarfile
 import threading
+import time
 import uuid
 import sys
 from pathlib import Path
@@ -31,6 +32,11 @@ NEOFORGE_INSTALLER = ("https://maven.neoforged.net/releases/net/neoforged/neofor
                       + NEOFORGE_VERSION + "/neoforge-" + NEOFORGE_VERSION + "-installer.jar")
 UA = {"User-Agent": "GalaxyColonyLauncher/1.0"}
 CHUNK = 1024 * 256
+# Оконный exe без консоли: дочерние консольные процессы (java.exe) нужно запускать
+# без собственного окна консоли, иначе Windows открывает отдельное чёрное окно.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_JAVA_CACHE = {"time": -1e9, "path": ""}
+_JAVA_CACHE_TTL = 15.0
 
 STATE = {"status": "Готов к работе", "busy": False, "logs": [], "progress": 0, "total": 0, "ready": False}
 
@@ -99,9 +105,31 @@ def save_ram_gb(value: int):
 def client_running() -> bool:
     try:
         pid = int(CLIENT_PID_FILE.read_text())
+    except (OSError, ValueError):
+        CLIENT_PID_FILE.unlink(missing_ok=True)
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) на Windows убивает процесс (TerminateProcess),
+        # поэтому проверяем его через OpenProcess/GetExitCodeProcess.
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            CLIENT_PID_FILE.unlink(missing_ok=True)
+            return False
+        try:
+            code = ctypes.c_ulong()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            if ok and code.value == 259:  # STILL_ACTIVE
+                return True
+        finally:
+            kernel32.CloseHandle(handle)
+        CLIENT_PID_FILE.unlink(missing_ok=True)
+        return False
+    try:
         os.kill(pid, 0)
         return True
-    except (OSError, ValueError, FileNotFoundError):
+    except OSError:
         CLIENT_PID_FILE.unlink(missing_ok=True)
         return False
 
@@ -126,26 +154,39 @@ def api(base: str, path: str, method: str = "GET", body: dict | None = None, tok
 
 def java_ok(java_bin: str) -> bool:
     try:
-        out = subprocess.check_output([java_bin, "-version"], stderr=subprocess.STDOUT, text=True, timeout=10)
+        out = subprocess.check_output([java_bin, "-version"], stderr=subprocess.STDOUT, text=True,
+                                      timeout=10, creationflags=NO_WINDOW)
         m = re.search(r'version "(\d+)', out)
         return bool(m) and int(m.group(1)) >= 21
     except Exception:
         return False
 
 
-def find_java() -> str:
-    if platform.system() == "Windows":
-        candidates = [APP / "jre/bin/java.exe"]
-        candidates.extend(APP.joinpath("jre").rglob("bin/java.exe"))
-    else:
-        candidates = [APP / "jre/bin/java"]
-    for jre in candidates:
-        if jre.exists() and java_ok(str(jre)):
-            return str(jre)
-    system = shutil.which("java")
-    if system and java_ok(system):
-        return system
+def _bundled_java() -> str:
+    jre = APP / "jre"
+    exe = "java.exe" if platform.system() == "Windows" else "java"
+    candidates = [jre / "bin" / exe]
+    if jre.exists():
+        candidates += [p for p in jre.rglob(exe) if p.parent.name == "bin"]
+    for c in candidates:
+        if c.is_file() and java_ok(str(c)):
+            return str(c)
     return ""
+
+
+def find_java(force: bool = False) -> str:
+    now = time.monotonic()
+    if not force and now - _JAVA_CACHE["time"] < _JAVA_CACHE_TTL:
+        return _JAVA_CACHE["path"]
+    bundled = _bundled_java()
+    if bundled:
+        path = bundled
+    else:
+        system = shutil.which("java")
+        path = system if system and java_ok(system) else ""
+    _JAVA_CACHE["time"] = now
+    _JAVA_CACHE["path"] = path
+    return path
 
 
 def install_java() -> str:
@@ -170,15 +211,27 @@ def install_java() -> str:
         with tarfile.open(dest) as tf:
             tf.extractall(target)
     exe = "java.exe" if os_name == "windows" else "java"
-    found = next((p for p in target.rglob("bin/" + exe) if p.is_file()), None)
+    found = next((p for p in target.rglob(exe) if p.parent.name == "bin" and p.is_file()), None)
     if not found:
         raise RuntimeError("В распакованном JRE не найден " + exe)
+    if platform.system() == "Windows":
+        # symlink на Windows требует прав администратора/режима разработчика,
+        # поэтому используем java.exe из распакованной папки напрямую.
+        dest.unlink(missing_ok=True)
+        _JAVA_CACHE.update(time=time.monotonic(), path=str(found))
+        log("Java 21 установлена")
+        return str(found)
+    bindir = target / "bin"
+    bindir.mkdir(exist_ok=True)
+    link = bindir / exe
+    if found.resolve() != link.resolve():
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(found.resolve())
     dest.unlink(missing_ok=True)
+    _JAVA_CACHE.update(time=time.monotonic(), path=str(link))
     log("Java 21 установлена")
-    # Windows требует специального права для symlink. Возвращаем настоящий
-    # java.exe из распакованного JRE; find_java() найдёт его и при следующем
-    # запуске. На Unix можно было бы сделать alias, но он не нужен.
-    return str(found)
+    return str(link)
 
 
 def neoforge_profile_path() -> Path:
@@ -200,7 +253,7 @@ def ensure_neoforge(java_bin: str):
             shutil.copyfileobj(r, f)
     log("Устанавливаю профиль NeoForge (библиотеки и ассеты скачаются автоматически)...")
     res = subprocess.run([java_bin, "-jar", str(installer), "--installClient", str(mc_home())],
-                         capture_output=True, text=True, timeout=900)
+                         capture_output=True, text=True, timeout=900, creationflags=NO_WINDOW)
     if res.returncode != 0 or not prof.exists():
         raise RuntimeError("Установка NeoForge завершилась с кодом " + str(res.returncode)
                            + ": " + (res.stdout + res.stderr)[-400:])
@@ -345,7 +398,8 @@ def launch_client(username: str, mc_uuid: str, access_token: str, ram_gb: int = 
     logfile = APP / "client.log"
     logfile.write_text(" ".join(cmd[:6]) + " ... [cmd length=" + str(len(cmd)) + "]\n")
     with logfile.open("a") as f:
-        proc = subprocess.Popen(cmd, cwd=str(mc_home()), stdout=f, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, cwd=str(mc_home()), stdout=f, stderr=subprocess.STDOUT,
+                                creationflags=NO_WINDOW)
     CLIENT_PID_FILE.write_text(str(proc.pid))
     def clear_pid():
         proc.wait()
@@ -385,23 +439,35 @@ class LauncherState:
         log("Авторизация успешна: " + self.profile["username"])
 
     def info(self) -> dict:
-        user = self.profile.get("username", "")
-        if self.token:
-            try:
-                me = api(self.base, "/api/me", token=self.token)
-                if me.get("ok"):
-                    user = me["username"]
-                    self.profile.update({"minecraft_name": me.get("minecraft_name", self.profile.get("minecraft_name", "")),
-                                         "uuid": me.get("uuid", self.profile.get("uuid", "")),
-                                         "signed_token": me.get("signed_token", "")})
-            except Exception:
-                pass
+        """Локальное состояние для интерфейса — без сетевых запросов."""
         return {**STATE, "base": self.base, "logged_in": bool(self.token),
-                "username": user, "minecraft_name": self.profile.get("minecraft_name", ""),
+                "username": self.profile.get("username", ""),
+                "minecraft_name": self.profile.get("minecraft_name", ""),
                 "uuid": self.profile.get("uuid", ""),
+                "access_token": self.profile.get("access_token") or self.token,
                 "signed_token": self.profile.get("signed_token", ""),
                 "mc_home": str(mc_home()), "java": find_java(),
                 "neoforge": neoforge_profile_path().exists()}
+
+    def refresh_profile(self):
+        """Подтянуть профиль и signed_token с сервера (вызывать из фонового потока)."""
+        if not self.token:
+            return
+        try:
+            me = api(self.base, "/api/me", token=self.token)
+        except Exception:
+            return
+        if not me.get("ok"):
+            return
+        self.profile.update({
+            "username": me.get("username", self.profile.get("username", "")),
+            "minecraft_name": me.get("minecraft_name", self.profile.get("minecraft_name", "")),
+            "uuid": me.get("uuid", self.profile.get("uuid", "")),
+        })
+        if me.get("signed_token"):
+            self.profile["signed_token"] = me["signed_token"]
+        if TOKEN_FILE.exists():
+            PROFILE_FILE.write_text(json.dumps(self.profile, indent=2))
 
     def _download(self, entry: dict):
         rel = entry["path"]
