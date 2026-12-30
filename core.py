@@ -397,8 +397,9 @@ class LauncherState:
         # Called by the 250 ms UI timer; never perform network requests here.
         return {**STATE, "base": self.base,
                 "logged_in": bool(self.token and self.profile.get("password")),
-                "username": user, "minecraft_name": self.profile.get("minecraft_name", ""),
+                 "username": user, "minecraft_name": self.profile.get("minecraft_name", ""),
                  "uuid": self.profile.get("uuid", ""),
+                 "access_token": self.profile.get("access_token", self.token),
                  "signed_token": self.profile.get("signed_token", ""),
                  "mc_home": "", "java": self.java_ready,
                  "neoforge": self.neoforge_ready}
