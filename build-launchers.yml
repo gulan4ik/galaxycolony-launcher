@@ -31,7 +31,7 @@ jobs:
         run: python -m PyInstaller --noconfirm --onefile --windowed --name GalaxyColonyLauncher --distpath dist main.py
       - if: runner.os == 'macOS'
         run: |
-          python -m PyInstaller --noconfirm --onefile --windowed --icon GalaxyColony.icns --name GalaxyColonyLauncher main.py
+          python -m PyInstaller --noconfirm --onedir --windowed --icon GalaxyColony.icns --name GalaxyColonyLauncher main.py
           ditto -c -k --sequesterRsrc --keepParent dist/GalaxyColonyLauncher.app dist/GalaxyColonyLauncher-macOS.zip
       - uses: actions/upload-artifact@v4
         with:
