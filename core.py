@@ -33,7 +33,7 @@ NEOFORGE_INSTALLER = ("https://maven.neoforged.net/releases/net/neoforged/neofor
                       + NEOFORGE_VERSION + "/neoforge-" + NEOFORGE_VERSION + "-installer.jar")
 UA = {"User-Agent": "GalaxyColonyLauncher/1.0"}
 CHUNK = 1024 * 256
-LAUNCHER_VERSION = "1.1.7"
+LAUNCHER_VERSION = "1.1.8"
 RELEASES_URL = "https://api.github.com/repos/gulan4ik/galaxycolony-launcher/releases/latest"
 MAC_RELEASE_URL = "https://galaxycolony.duckdns.org/downloads/GalaxyColonyLauncher-macOS-{tag}.zip"
 
