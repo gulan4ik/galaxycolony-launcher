@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import tarfile
 import threading
-import time
 import uuid
 import sys
 from pathlib import Path
@@ -32,11 +31,6 @@ NEOFORGE_INSTALLER = ("https://maven.neoforged.net/releases/net/neoforged/neofor
                       + NEOFORGE_VERSION + "/neoforge-" + NEOFORGE_VERSION + "-installer.jar")
 UA = {"User-Agent": "GalaxyColonyLauncher/1.0"}
 CHUNK = 1024 * 256
-# Оконный exe без консоли: дочерние консольные процессы (java.exe) нужно запускать
-# без собственного окна консоли, иначе Windows открывает отдельное чёрное окно.
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_JAVA_CACHE = {"time": -1e9, "path": ""}
-_JAVA_CACHE_TTL = 15.0
 
 STATE = {"status": "Готов к работе", "busy": False, "logs": [], "progress": 0, "total": 0, "ready": False}
 
@@ -105,31 +99,9 @@ def save_ram_gb(value: int):
 def client_running() -> bool:
     try:
         pid = int(CLIENT_PID_FILE.read_text())
-    except (OSError, ValueError):
-        CLIENT_PID_FILE.unlink(missing_ok=True)
-        return False
-    if os.name == "nt":
-        # os.kill(pid, 0) на Windows убивает процесс (TerminateProcess),
-        # поэтому проверяем его через OpenProcess/GetExitCodeProcess.
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            CLIENT_PID_FILE.unlink(missing_ok=True)
-            return False
-        try:
-            code = ctypes.c_ulong()
-            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-            if ok and code.value == 259:  # STILL_ACTIVE
-                return True
-        finally:
-            kernel32.CloseHandle(handle)
-        CLIENT_PID_FILE.unlink(missing_ok=True)
-        return False
-    try:
         os.kill(pid, 0)
         return True
-    except OSError:
+    except (OSError, ValueError, FileNotFoundError):
         CLIENT_PID_FILE.unlink(missing_ok=True)
         return False
 
@@ -154,39 +126,21 @@ def api(base: str, path: str, method: str = "GET", body: dict | None = None, tok
 
 def java_ok(java_bin: str) -> bool:
     try:
-        out = subprocess.check_output([java_bin, "-version"], stderr=subprocess.STDOUT, text=True,
-                                      timeout=10, creationflags=NO_WINDOW)
+        out = subprocess.check_output([java_bin, "-version"], stderr=subprocess.STDOUT, text=True, timeout=10)
         m = re.search(r'version "(\d+)', out)
         return bool(m) and int(m.group(1)) >= 21
     except Exception:
         return False
 
 
-def _bundled_java() -> str:
-    jre = APP / "jre"
-    exe = "java.exe" if platform.system() == "Windows" else "java"
-    candidates = [jre / "bin" / exe]
-    if jre.exists():
-        candidates += [p for p in jre.rglob(exe) if p.parent.name == "bin"]
-    for c in candidates:
-        if c.is_file() and java_ok(str(c)):
-            return str(c)
+def find_java() -> str:
+    jre = APP / "jre/bin/java.exe" if platform.system() == "Windows" else APP / "jre/bin/java"
+    if jre.exists() and java_ok(str(jre)):
+        return str(jre)
+    system = shutil.which("java")
+    if system and java_ok(system):
+        return system
     return ""
-
-
-def find_java(force: bool = False) -> str:
-    now = time.monotonic()
-    if not force and now - _JAVA_CACHE["time"] < _JAVA_CACHE_TTL:
-        return _JAVA_CACHE["path"]
-    bundled = _bundled_java()
-    if bundled:
-        path = bundled
-    else:
-        system = shutil.which("java")
-        path = system if system and java_ok(system) else ""
-    _JAVA_CACHE["time"] = now
-    _JAVA_CACHE["path"] = path
-    return path
 
 
 def install_java() -> str:
@@ -211,25 +165,15 @@ def install_java() -> str:
         with tarfile.open(dest) as tf:
             tf.extractall(target)
     exe = "java.exe" if os_name == "windows" else "java"
-    found = next((p for p in target.rglob(exe) if p.parent.name == "bin" and p.is_file()), None)
+    found = next((p for p in target.rglob("bin/" + exe) if p.is_file()), None)
     if not found:
         raise RuntimeError("В распакованном JRE не найден " + exe)
-    if platform.system() == "Windows":
-        # symlink на Windows требует прав администратора/режима разработчика,
-        # поэтому используем java.exe из распакованной папки напрямую.
-        dest.unlink(missing_ok=True)
-        _JAVA_CACHE.update(time=time.monotonic(), path=str(found))
-        log("Java 21 установлена")
-        return str(found)
     bindir = target / "bin"
     bindir.mkdir(exist_ok=True)
     link = bindir / exe
     if found.resolve() != link.resolve():
-        if link.is_symlink() or link.exists():
-            link.unlink()
         link.symlink_to(found.resolve())
     dest.unlink(missing_ok=True)
-    _JAVA_CACHE.update(time=time.monotonic(), path=str(link))
     log("Java 21 установлена")
     return str(link)
 
@@ -253,7 +197,7 @@ def ensure_neoforge(java_bin: str):
             shutil.copyfileobj(r, f)
     log("Устанавливаю профиль NeoForge (библиотеки и ассеты скачаются автоматически)...")
     res = subprocess.run([java_bin, "-jar", str(installer), "--installClient", str(mc_home())],
-                         capture_output=True, text=True, timeout=900, creationflags=NO_WINDOW)
+                         capture_output=True, text=True, timeout=900)
     if res.returncode != 0 or not prof.exists():
         raise RuntimeError("Установка NeoForge завершилась с кодом " + str(res.returncode)
                            + ": " + (res.stdout + res.stderr)[-400:])
@@ -275,17 +219,6 @@ def _os_name() -> str:
 def _arch() -> str:
     m = platform.machine().lower()
     return "x86" if m in ("i386", "i686", "x86") else "x64"
-
-
-def _unsupported_graphics_mod(path: str) -> bool:
-    """Iris/Sodium versions in the old pack break GeckoLib rendering."""
-    normalized = path.replace("\\", "/").lower()
-    name = Path(normalized).name
-    return (
-        "/mods/" in "/" + normalized
-        and name.endswith(".jar")
-        and name.startswith(("iris-", "sodium-"))
-    )
 
 
 def _allowed(entry) -> bool:
@@ -323,127 +256,6 @@ def _flatten(args):
     return out
 
 
-LIBRARY_URL = "https://libraries.minecraft.net/"
-ASSET_URL = "https://resources.download.minecraft.net/"
-
-
-def _parent_profile() -> dict:
-    mc = mc_home()
-    neo = json.loads(neoforge_profile_path().read_text())
-    parent_id = neo.get("inheritsFrom", "1.21.1")
-    parent_path = mc / "versions" / parent_id / (parent_id + ".json")
-    return json.loads(parent_path.read_text()) if parent_path.exists() else {}
-
-
-def ensure_assets():
-    """Скачать индекс ресурсов ванильного Minecraft и недостающие объекты (звуки, текстуры, иконки)."""
-    if not neoforge_profile_path().exists():
-        return
-    parent = _parent_profile()
-    meta = parent.get("assetIndex") or {}
-    idx_id = str(meta.get("id") or parent.get("assets") or "17")
-    assets = mc_home() / "assets"
-    idx_dir = assets / "indexes"
-    idx_dir.mkdir(parents=True, exist_ok=True)
-    idx_path = idx_dir / (idx_id + ".json")
-    need_index = not idx_path.exists()
-    if not need_index and meta.get("sha1"):
-        need_index = hashlib.sha1(idx_path.read_bytes()).hexdigest() != meta["sha1"]
-    if need_index:
-        url = meta.get("url") or ("https://piston-meta.mojang.com/mc/assets/" + idx_id + "/" + idx_id + ".json")
-        log("Скачиваю индекс ресурсов Minecraft " + idx_id + "...")
-        with urlopen(Request(url, headers=UA), timeout=120) as r:
-            idx_path.write_bytes(r.read())
-    index = json.loads(idx_path.read_text(encoding="utf-8"))
-    objects = index.get("objects", {})
-    obj_dir = assets / "objects"
-    todo = []
-    for o in objects.values():
-        h = o.get("hash", "")
-        if h and not (obj_dir / h[:2] / h).is_file():
-            todo.append(h)
-    todo = list(dict.fromkeys(todo))
-    if not todo:
-        return
-    log(f"Докачиваю ресурсы Minecraft: {len(todo)} из {len(objects)}...")
-    STATE["progress"] = 0
-    STATE["total"] = len(todo)
-
-    def fetch(h):
-        dest = obj_dir / h[:2] / h
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix(".part")
-        with urlopen(Request(ASSET_URL + h[:2] + "/" + h, headers=UA), timeout=120) as r, tmp.open("wb") as f:
-            shutil.copyfileobj(r, f)
-        tmp.replace(dest)
-        STATE["progress"] += 1
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        futs = [ex.submit(fetch, h) for h in todo]
-        for fut in concurrent.futures.as_completed(futs):
-            fut.result()
-    log("Ресурсы Minecraft загружены")
-
-
-def _profile_libraries() -> list[tuple[str, str]]:
-    """(относительный путь, url) библиотек профилей NeoForge и ванильного Minecraft для текущей ОС."""
-    neo = json.loads(neoforge_profile_path().read_text())
-    parent = _parent_profile()
-    out, seen = [], set()
-    for prof in (parent, neo):
-        for lib in prof.get("libraries", []):
-            if not _allowed(lib):
-                continue
-            art = lib.get("downloads", {}).get("artifact", {})
-            rel = art.get("path")
-            if not rel or rel in seen:
-                continue
-            seen.add(rel)
-            out.append((rel, art.get("url") or (LIBRARY_URL + rel)))
-    return out
-
-
-def ensure_libraries():
-    """Докачать отсутствующие библиотеки Minecraft/NeoForge (netty, authlib, lwjgl и т.д.)."""
-    if not neoforge_profile_path().exists():
-        return
-    base = mc_home() / "libraries"
-    missing = [(rel, url) for rel, url in _profile_libraries() if not (base / rel).is_file()]
-    if not missing:
-        return
-    log(f"Докачиваю библиотеки Minecraft/NeoForge: {len(missing)} шт.")
-    for rel, url in missing:
-        dest = base / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix(dest.suffix + ".part")
-        with urlopen(Request(url, headers=UA), timeout=120) as r, tmp.open("wb") as f:
-            shutil.copyfileobj(r, f)
-        tmp.replace(dest)
-    log("Библиотеки загружены")
-
-
-def disable_extra_mods(files: list[dict]):
-    """Перенести в mods_disabled/ jar-моды, которых нет в манифесте лаунчера."""
-    mods_dir = mc_home() / "mods"
-    if not mods_dir.is_dir():
-        return
-    expected = {str(e.get("path", "")).replace("\\", "/") for e in files}
-    backup_dir = mc_home() / "mods_disabled"
-    moved = []
-    for p in sorted(mods_dir.glob("*.jar")):
-        if ("mods/" + p.name) in expected:
-            continue
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        target = backup_dir / p.name
-        if target.exists():
-            target.unlink()
-        p.replace(target)
-        moved.append(p.name)
-    if moved:
-        log(f"Отключены лишние моды ({len(moved)}): " + ", ".join(moved[:8])
-            + (" ..." if len(moved) > 8 else "") + f" (перенесены в {backup_dir})")
-
-
 def build_launch_command(java_bin: str, username: str, mc_uuid: str, access_token: str,
                          ram_gb: int = 4) -> list[str]:
     """Собрать команду прямого запуска NeoForge 21.1.235 с данными аккаунта сайта."""
@@ -455,25 +267,16 @@ def build_launch_command(java_bin: str, username: str, mc_uuid: str, access_toke
 
     libs = []
     seen = set()
-    missing = []
     for prof in (parent, neo):
         for lib in prof.get("libraries", []):
-            if not _allowed(lib):
-                continue
             art = lib.get("downloads", {}).get("artifact", {})
             rel = art.get("path")
             if not rel:
                 continue
             p = mc / "libraries" / rel
-            if p.exists():
-                if str(p) not in seen:
-                    seen.add(str(p))
-                    libs.append(str(p))
-            elif rel not in missing:
-                missing.append(rel)
-    if missing:
-        raise RuntimeError("Не хватает библиотек (" + str(len(missing)) + "): " + ", ".join(missing[:5])
-                           + ". Нажми «Проверить / докачать»")
+            if p.exists() and str(p) not in seen:
+                seen.add(str(p))
+                libs.append(str(p))
     client = mc / "libraries" / "net" / "neoforged" / "neoforge" / NEOFORGE_VERSION / (
         "neoforge-" + NEOFORGE_VERSION + "-client.jar")
     if not client.exists():
@@ -535,14 +338,11 @@ def launch_client(username: str, mc_uuid: str, access_token: str, ram_gb: int = 
     if client_running():
         raise RuntimeError("Клиент уже запущен")
     java = find_java() or install_java()
-    ensure_libraries()
-    ensure_assets()
     cmd = build_launch_command(java, username, mc_uuid, access_token, ram_gb)
     logfile = APP / "client.log"
     logfile.write_text(" ".join(cmd[:6]) + " ... [cmd length=" + str(len(cmd)) + "]\n")
     with logfile.open("a") as f:
-        proc = subprocess.Popen(cmd, cwd=str(mc_home()), stdout=f, stderr=subprocess.STDOUT,
-                                creationflags=NO_WINDOW)
+        proc = subprocess.Popen(cmd, cwd=str(mc_home()), stdout=f, stderr=subprocess.STDOUT)
     CLIENT_PID_FILE.write_text(str(proc.pid))
     def clear_pid():
         proc.wait()
@@ -566,7 +366,8 @@ class LauncherState:
         elif not self.token:
             PROFILE_FILE.unlink(missing_ok=True)
 
-    def save_token(self, res: dict, username: str, mc_name: str, remember: bool = True):
+    def save_token(self, res: dict, username: str, mc_name: str,
+                   remember: bool = True, password: str = ""):
         self.token = res["token"]
         mc = res.get("minecraft_name", mc_name) or username
         self.profile.update({"username": res.get("username", username),
@@ -574,43 +375,39 @@ class LauncherState:
                              "uuid": res.get("uuid", offline_uuid(mc)),
                              "access_token": res.get("access_token", self.token)})
         if remember:
+            self.profile["password"] = password
             TOKEN_FILE.write_text(json.dumps({"server": self.base, "token": self.token}))
             PROFILE_FILE.write_text(json.dumps(self.profile, indent=2))
+            try:
+                TOKEN_FILE.chmod(0o600)
+                PROFILE_FILE.chmod(0o600)
+            except OSError:
+                pass
         else:
+            self.profile.pop("password", None)
             TOKEN_FILE.unlink(missing_ok=True)
             PROFILE_FILE.unlink(missing_ok=True)
         log("Авторизация успешна: " + self.profile["username"])
 
     def info(self) -> dict:
-        """Локальное состояние для интерфейса — без сетевых запросов."""
-        return {**STATE, "base": self.base, "logged_in": bool(self.token),
-                "username": self.profile.get("username", ""),
-                "minecraft_name": self.profile.get("minecraft_name", ""),
+        user = self.profile.get("username", "")
+        if self.token and self.profile.get("password"):
+            try:
+                me = api(self.base, "/api/me", token=self.token)
+                if me.get("ok"):
+                    user = me["username"]
+                    self.profile.update({"minecraft_name": me.get("minecraft_name", self.profile.get("minecraft_name", "")),
+                                         "uuid": me.get("uuid", self.profile.get("uuid", "")),
+                                         "signed_token": me.get("signed_token", "")})
+            except Exception:
+                pass
+        return {**STATE, "base": self.base,
+                "logged_in": bool(self.token and self.profile.get("password")),
+                "username": user, "minecraft_name": self.profile.get("minecraft_name", ""),
                 "uuid": self.profile.get("uuid", ""),
-                "access_token": self.profile.get("access_token") or self.token,
                 "signed_token": self.profile.get("signed_token", ""),
                 "mc_home": str(mc_home()), "java": find_java(),
                 "neoforge": neoforge_profile_path().exists()}
-
-    def refresh_profile(self):
-        """Подтянуть профиль и signed_token с сервера (вызывать из фонового потока)."""
-        if not self.token:
-            return
-        try:
-            me = api(self.base, "/api/me", token=self.token)
-        except Exception:
-            return
-        if not me.get("ok"):
-            return
-        self.profile.update({
-            "username": me.get("username", self.profile.get("username", "")),
-            "minecraft_name": me.get("minecraft_name", self.profile.get("minecraft_name", "")),
-            "uuid": me.get("uuid", self.profile.get("uuid", "")),
-        })
-        if me.get("signed_token"):
-            self.profile["signed_token"] = me["signed_token"]
-        if TOKEN_FILE.exists():
-            PROFILE_FILE.write_text(json.dumps(self.profile, indent=2))
 
     def _download(self, entry: dict):
         rel = entry["path"]
@@ -635,36 +432,24 @@ class LauncherState:
         return "ok"
 
     def sync(self):
-        if not self.token:
-            set_status("Сначала войди в аккаунт", busy=False, ready=False)
-            return {"ok": False, "error": "Сначала войди или зарегистрируйся"}
+        if not self.token or not self.profile.get("password"):
+            set_status("Введите пароль и выполните вход", busy=False, ready=False)
+            return {"ok": False, "error": "Введите пароль и выполните вход"}
 
         def job():
             try:
                 set_status("Проверяю Java, NeoForge и файлы...", busy=True, ready=False)
                 manifest = api(self.base, "/api/manifest", token=self.token)
-                files = [
-                    entry for entry in manifest["files"]
-                    if not _unsupported_graphics_mod(entry["path"])
-                ]
-                # Do not leave incompatible graphics mods from older installs.
-                for entry in manifest["files"]:
-                    if _unsupported_graphics_mod(entry["path"]):
-                        (mc_home() / entry["path"]).unlink(missing_ok=True)
+                files = manifest["files"]
                 STATE["progress"] = 0
                 STATE["total"] = len(files)
                 java = find_java() or install_java()
                 ensure_neoforge(java)
-                ensure_libraries()
-                ensure_assets()
-                disable_extra_mods(files)
                 todo = [e for e in files
                         if not (mc_home() / e["path"]).exists()
                         or (mc_home() / e["path"]).stat().st_size != e["size"]
                         or sha256_file(mc_home() / e["path"]) != e["sha256"]]
                 log(f"Файлов: {len(files)}, требует скачивания: {len(todo)}")
-                STATE["progress"] = 0
-                STATE["total"] = max(1, len(files))
                 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                     for fut in concurrent.futures.as_completed([ex.submit(self._download, e) for e in todo]):
                         fut.result()
