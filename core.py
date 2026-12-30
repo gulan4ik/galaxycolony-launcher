@@ -14,6 +14,8 @@ import tarfile
 import threading
 import uuid
 import sys
+import shlex
+import zipfile
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -31,8 +33,71 @@ NEOFORGE_INSTALLER = ("https://maven.neoforged.net/releases/net/neoforged/neofor
                       + NEOFORGE_VERSION + "/neoforge-" + NEOFORGE_VERSION + "-installer.jar")
 UA = {"User-Agent": "GalaxyColonyLauncher/1.0"}
 CHUNK = 1024 * 256
+LAUNCHER_VERSION = "1.1.6"
+RELEASES_URL = "https://api.github.com/repos/gulan4ik/galaxycolony-launcher/releases/latest"
+MAC_RELEASE_URL = "https://galaxycolony.duckdns.org/downloads/GalaxyColonyLauncher-macOS-{tag}.zip"
 
 STATE = {"status": "Готов к работе", "busy": False, "logs": [], "progress": 0, "total": 0, "ready": False}
+
+
+def _version(value):
+    nums = re.findall(r"\d+", value or "")
+    return tuple(int(x) for x in nums[:4]) or (0,)
+
+
+def _update_url(release):
+    if platform.system() == "Darwin":
+        return MAC_RELEASE_URL.format(tag=release.get("tag_name", "").lstrip("v"))
+    wanted = "GalaxyColonyLauncher.exe" if platform.system() == "Windows" else "GalaxyColonyLauncher"
+    return next((a.get("browser_download_url") for a in release.get("assets", [])
+                 if a.get("name") == wanted), None)
+
+
+def check_launcher_update():
+    if not getattr(sys, "frozen", False):
+        return False
+    try:
+        req = Request(RELEASES_URL, headers={**UA, "Accept": "application/vnd.github+json"})
+        with urlopen(req, timeout=4) as response:
+            release = json.loads(response.read().decode())
+        tag = release.get("tag_name", "")
+        if _version(tag) <= _version(LAUNCHER_VERSION):
+            return False
+        url = _update_url(release)
+        if not url:
+            return False
+        mac = platform.system() == "Darwin"
+        downloaded = APP / ("launcher-update.zip" if mac else "launcher-update.bin")
+        with urlopen(Request(url, headers=UA), timeout=180) as response, downloaded.open("wb") as out:
+            shutil.copyfileobj(response, out)
+        current = Path(sys.executable).resolve()
+        if platform.system() == "Windows":
+            script = APP / "update-launcher.cmd"
+            script.write_text("@echo off\n"
+                "timeout /t 2 /nobreak >nul\n"
+                f"move /y {shlex.quote(str(downloaded))} {shlex.quote(str(current))} >nul\n"
+                f"start \"\" {shlex.quote(str(current))}\n"
+                "del \"%~f0\"\n", encoding="utf-8")
+            subprocess.Popen(["cmd", "/c", str(script)], creationflags=0x00000008)
+        elif mac:
+            old_app = current.parents[2]
+            unpack = APP / "launcher-unpack"
+            shutil.rmtree(unpack, ignore_errors=True)
+            with zipfile.ZipFile(downloaded) as archive:
+                archive.extractall(unpack)
+            new_app = unpack / "GalaxyColonyLauncher.app"
+            command = (f"sleep 2; rm -rf {shlex.quote(str(old_app))}; "
+                       f"mv {shlex.quote(str(new_app))} {shlex.quote(str(old_app))}; "
+                       f"open {shlex.quote(str(old_app))}")
+            subprocess.Popen(["/bin/sh", "-c", command], start_new_session=True)
+        else:
+            os.replace(downloaded, current)
+            current.chmod(current.stat().st_mode | 0o111)
+            os.execv(str(current), [str(current), *sys.argv[1:]])
+        os._exit(0)
+    except Exception as exc:
+        print("[Launcher] Проверка обновления пропущена:", exc, flush=True)
+    return False
 
 
 def log(msg: str):
@@ -401,8 +466,24 @@ class LauncherState:
                  "uuid": self.profile.get("uuid", ""),
                  "access_token": self.profile.get("access_token", self.token),
                  "signed_token": self.profile.get("signed_token", ""),
-                 "mc_home": "", "java": self.java_ready,
-                 "neoforge": self.neoforge_ready}
+                  "mc_home": "", "java": self.java_ready,
+                  "neoforge": self.neoforge_ready}
+
+    def refresh_signed_token(self):
+        if not self.token:
+            raise RuntimeError("Выполните вход в лаунчер")
+        res = api(self.base, "/api/me", token=self.token)
+        signed = res.get("signed_token", "")
+        if not signed:
+            raise RuntimeError("Сервер не выдал токен лаунчера")
+        self.profile.update({
+            "username": res.get("username", self.profile.get("username", "")),
+            "minecraft_name": res.get("minecraft_name", self.profile.get("minecraft_name", "")),
+            "uuid": res.get("uuid", self.profile.get("uuid", "")),
+            "signed_token": signed,
+        })
+        PROFILE_FILE.write_text(json.dumps(self.profile, indent=2))
+        return signed
 
     def _download(self, entry: dict):
         rel = entry["path"]
