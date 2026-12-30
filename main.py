@@ -176,9 +176,9 @@ class LauncherWindow(QWidget):
             b.setFixedWidth(30)
             b.clicked.connect(slot)
             hl.addWidget(b)
-        settings = QPushButton("⚙")
+        settings = QPushButton("⚙ Настройки")
         settings.setObjectName("win")
-        settings.setFixedWidth(30)
+        settings.setFixedWidth(105)
         settings.clicked.connect(self.show_settings)
         hl.insertWidget(1, settings)
         return bar
@@ -361,15 +361,13 @@ class LauncherWindow(QWidget):
 
     def play(self):
         if core.neoforge_profile_path().exists():
-            info = self.ls.info()
-            mc = info["minecraft_name"] or info["username"]
-            uuid = info["uuid"] or core.offline_uuid(mc)
-            try:
-                core.launch_client(mc, uuid, info.get("signed_token") or info["access_token"] or self.ls.token,
-                                   ram_gb=core.configured_ram_gb())
-            except Exception as exc:
-                core.set_status("Ошибка запуска: " + str(exc), busy=False, ready=True)
-                core.log("Ошибка запуска: " + str(exc))
+            def launch():
+                info = self.ls.info()
+                signed_token = self.ls.refresh_signed_token()
+                mc = self.ls.profile.get("minecraft_name") or info["username"]
+                mc_uuid = self.ls.profile.get("uuid") or core.offline_uuid(mc)
+                core.launch_client(mc, mc_uuid, signed_token, ram_gb=core.configured_ram_gb())
+            self._call(launch)
             self.refresh()
 
     def show_settings(self):
@@ -405,6 +403,7 @@ class LauncherWindow(QWidget):
 
 
 def main():
+    core.check_launcher_update()
     app = QApplication(sys.argv)
     w = LauncherWindow()
     w.show()
