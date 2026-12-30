@@ -155,9 +155,10 @@ class LauncherWindow(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(250)
-        if self.ls.token:
-            QTimer.singleShot(300, lambda: self._call(self.ls.refresh_profile))
-            QTimer.singleShot(400, self.ls.sync)
+        if self.ls.token and self.ls.profile.get("password"):
+            QTimer.singleShot(300, self.ls.sync)
+        elif self.ls.token:
+            core.set_status("Введите пароль и выполните вход", busy=False, ready=False)
         self.refresh()
 
     def titlebar(self):
@@ -184,13 +185,15 @@ class LauncherWindow(QWidget):
 
     def _lock_instance(self):
         lock_path = core.APP / "launcher.lock"
-        handle = lock_path.open("a+b")
+        handle = lock_path.open("a+")
         try:
             if fcntl is not None:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             else:
                 import msvcrt
                 handle.seek(0)
+                handle.write("1")
+                handle.flush()
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             return handle
         except OSError:
@@ -257,6 +260,7 @@ class LauncherWindow(QWidget):
         self.edPass = QLineEdit()
         self.edPass.setPlaceholderText("Пароль")
         self.edPass.setEchoMode(QLineEdit.Password)
+        self.edPass.setText(self.ls.profile.get("password", ""))
         for e in (self.edUser, self.edPass):
             grid.addWidget(e, 1)
         v1.addLayout(grid)
@@ -339,12 +343,13 @@ class LauncherWindow(QWidget):
 
     def login(self):
         u, p = self.edUser.text().strip(), self.edPass.text()
-        def run():
-            self.ls.save_token(
-                core.api(self.ls.base, "/api/login", "POST", {"email": u, "password": p}),
-                u, "", self.chkRemember.isChecked())
-            self.ls.refresh_profile()
-        self._call(run)
+        if not u or not p:
+            core.log("Авторизация отменена: введите email и пароль")
+            core.set_status("Введите email и пароль", busy=False, ready=False)
+            return
+        self._call(lambda: self.ls.save_token(
+            core.api(self.ls.base, "/api/login", "POST", {"email": u, "password": p}),
+            u, "", self.chkRemember.isChecked(), p))
 
     def sync(self):
         self._call(self.ls.sync)
@@ -359,10 +364,9 @@ class LauncherWindow(QWidget):
             info = self.ls.info()
             mc = info["minecraft_name"] or info["username"]
             uuid = info["uuid"] or core.offline_uuid(mc)
-            token = (info.get("signed_token") or info.get("access_token")
-                     or self.ls.profile.get("access_token") or self.ls.token)
             try:
-                core.launch_client(mc, uuid, token, ram_gb=core.configured_ram_gb())
+                core.launch_client(mc, uuid, info.get("signed_token") or info["access_token"] or self.ls.token,
+                                   ram_gb=core.configured_ram_gb())
             except Exception as exc:
                 core.set_status("Ошибка запуска: " + str(exc), busy=False, ready=True)
                 core.log("Ошибка запуска: " + str(exc))
