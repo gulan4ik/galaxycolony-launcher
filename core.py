@@ -373,7 +373,8 @@ class LauncherState:
         self.profile.update({"username": res.get("username", username),
                              "minecraft_name": mc,
                              "uuid": res.get("uuid", offline_uuid(mc)),
-                             "access_token": res.get("access_token", self.token)})
+                             "access_token": res.get("access_token", self.token),
+                             "signed_token": res.get("signed_token", "")})
         if remember:
             self.profile["password"] = password
             TOKEN_FILE.write_text(json.dumps({"server": self.base, "token": self.token}))
@@ -391,16 +392,7 @@ class LauncherState:
 
     def info(self) -> dict:
         user = self.profile.get("username", "")
-        if self.token and self.profile.get("password"):
-            try:
-                me = api(self.base, "/api/me", token=self.token)
-                if me.get("ok"):
-                    user = me["username"]
-                    self.profile.update({"minecraft_name": me.get("minecraft_name", self.profile.get("minecraft_name", "")),
-                                         "uuid": me.get("uuid", self.profile.get("uuid", "")),
-                                         "signed_token": me.get("signed_token", "")})
-            except Exception:
-                pass
+        # Called by the 250 ms UI timer; never perform network requests here.
         return {**STATE, "base": self.base,
                 "logged_in": bool(self.token and self.profile.get("password")),
                 "username": user, "minecraft_name": self.profile.get("minecraft_name", ""),
