@@ -358,6 +358,8 @@ class LauncherState:
         self.base = DEFAULT_SERVER
         self.token = ""
         self.profile = {}
+        self.java_ready = False
+        self.neoforge_ready = False
         if TOKEN_FILE.exists():
             saved = json.loads(TOKEN_FILE.read_text())
             self.token = saved.get("token", "")
@@ -396,10 +398,10 @@ class LauncherState:
         return {**STATE, "base": self.base,
                 "logged_in": bool(self.token and self.profile.get("password")),
                 "username": user, "minecraft_name": self.profile.get("minecraft_name", ""),
-                "uuid": self.profile.get("uuid", ""),
-                "signed_token": self.profile.get("signed_token", ""),
-                "mc_home": str(mc_home()), "java": find_java(),
-                "neoforge": neoforge_profile_path().exists()}
+                 "uuid": self.profile.get("uuid", ""),
+                 "signed_token": self.profile.get("signed_token", ""),
+                 "mc_home": "", "java": self.java_ready,
+                 "neoforge": self.neoforge_ready}
 
     def _download(self, entry: dict):
         rel = entry["path"]
@@ -437,6 +439,8 @@ class LauncherState:
                 STATE["total"] = len(files)
                 java = find_java() or install_java()
                 ensure_neoforge(java)
+                self.java_ready = True
+                self.neoforge_ready = True
                 todo = [e for e in files
                         if not (mc_home() / e["path"]).exists()
                         or (mc_home() / e["path"]).stat().st_size != e["size"]
